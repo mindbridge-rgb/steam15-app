@@ -69,6 +69,90 @@ const speak = (text, rate, onEnd) => {
   return true
 }
 
+// ---- Nhạc nền & tích tắc: tự tạo bằng Web Audio (không cần file, không bản quyền) ----
+let mMaster, session, tickN = 0
+const duck = on => { if (mMaster) mMaster.gain.setTargetAtTime(on ? 0.2 : 1, ctx.currentTime, 0.5) }
+const stopMusic = () => {
+  const s = session
+  session = null
+  if (!s) return
+  clearInterval(s.timer)
+  s.out.gain.setTargetAtTime(0, ctx.currentTime, 0.4)
+  setTimeout(() => { s.srcs.forEach(n => { try { n.stop() } catch { /* đã dừng */ } }); try { s.out.disconnect() } catch { /* đã ngắt */ } }, 2000)
+}
+const startMusic = kind => {
+  stopMusic()
+  if (kind === 'off') return
+  try {
+    const c = audio()
+    if (!mMaster) { mMaster = c.createGain(); mMaster.connect(c.destination) }
+    const out = c.createGain()
+    out.gain.value = 0
+    out.connect(mMaster)
+    out.gain.setTargetAtTime(1, c.currentTime, 1.2)
+    const s = { out, timer: null, srcs: [] }
+    session = s
+    if (kind === 'rain') {
+      const len = c.sampleRate * 2, buf = c.createBuffer(1, len, c.sampleRate), d = buf.getChannelData(0)
+      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1
+      const src = c.createBufferSource(), f = c.createBiquadFilter(), g = c.createGain()
+      src.buffer = buf; src.loop = true
+      f.type = 'lowpass'; f.frequency.value = 1400
+      g.gain.value = 0.05
+      src.connect(f); f.connect(g); g.connect(out); src.start()
+      s.srcs.push(src)
+    } else {
+      const chords = [[261.6, 329.6, 392, 493.9], [220, 261.6, 329.6, 392], [174.6, 220, 261.6, 329.6], [196, 246.9, 293.7, 392]]
+      let k = 0
+      const play = () => {
+        const t = c.currentTime
+        chords[k++ % 4].forEach((fr, i) => {
+          const o = c.createOscillator(), g = c.createGain(), lp = c.createBiquadFilter()
+          o.type = 'sine'; o.frequency.value = fr; o.detune.value = i * 4
+          lp.type = 'lowpass'; lp.frequency.value = 900
+          g.gain.setValueAtTime(0.001, t)
+          g.gain.exponentialRampToValueAtTime(0.05, t + 2.5)
+          g.gain.exponentialRampToValueAtTime(0.001, t + 8.8)
+          o.connect(lp); lp.connect(g); g.connect(out)
+          o.start(t); o.stop(t + 9)
+        })
+      }
+      play()
+      s.timer = setInterval(play, 8000)
+    }
+  } catch { /* trình duyệt chặn âm thanh */ }
+}
+const tick = () => {
+  try {
+    const c = audio(), t = c.currentTime, o = c.createOscillator(), g = c.createGain()
+    o.type = 'triangle'; o.frequency.value = tickN++ % 2 ? 700 : 950
+    g.gain.setValueAtTime(0.07, t)
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.06)
+    o.connect(g); g.connect(c.destination)
+    o.start(t); o.stop(t + 0.07)
+  } catch { /* trình duyệt chặn âm thanh */ }
+}
+
+// ---- Giọng đọc thu sẵn (mp3 trong public/audio). Không có file thì dùng giọng của điện thoại ----
+const SILENT = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA='
+const voice = typeof Audio !== 'undefined' ? new Audio() : null
+let manifest = {}
+if (voice) fetch('/audio/manifest.json').then(r => (r.ok ? r.json() : {})).then(m => { manifest = m }).catch(() => {})
+const unlockVoice = () => { if (voice) { voice.src = SILENT; voice.play().then(() => voice.pause()).catch(() => {}) } }
+const stopVoice = () => {
+  if (voice) { voice.onended = voice.onerror = null; voice.pause() }
+  'speechSynthesis' in window && speechSynthesis.cancel()
+}
+const playVoice = (key, rate, onEnd) => {
+  if (!voice || !manifest[key]) return false
+  stopVoice()
+  voice.src = `/audio/${key}.mp3`
+  voice.playbackRate = rate
+  voice.onended = voice.onerror = onEnd
+  voice.play().catch(onEnd)
+  return true
+}
+
 const Tags = ({ steam }) => steam.map(l => (
   <span key={l} className={`w-5 h-5 rounded-md border text-[10px] font-extrabold flex items-center justify-center ${STEAM_COLORS[l]}`}>{l}</span>
 ))
@@ -114,14 +198,18 @@ function Play({ a, prefs, setPrefs, onClose, onComplete, onClaim }) {
   const [claimed, setClaimed] = useState([])
   const st = stageOf(rem)
   const prev = useRef(0)
+  const pr = useRef(prefs)
+  pr.current = prefs
 
   useEffect(() => {
     if (!run) return
-    const id = setInterval(() => setRem(r => Math.max(0, r - 1)), 1000)
+    const id = setInterval(() => { setRem(r => Math.max(0, r - 1)); if (pr.current.tick) tick() }, 1000)
     return () => clearInterval(id)
   }, [run])
   useEffect(() => { if (rem === 0) setRun(false) }, [rem])
-  useEffect(() => () => { 'speechSynthesis' in window && speechSynthesis.cancel() }, [])
+  useEffect(() => () => { stopMusic(); stopVoice() }, [])
+  useEffect(() => { duck(talking) }, [talking])
+  useEffect(() => { if (run && prefs.music !== 'off') startMusic(prefs.music); else stopMusic() }, [run, prefs.music]) // eslint-disable-line
   useEffect(() => {
     if (st === prev.current) return
     prev.current = st
@@ -130,18 +218,20 @@ function Play({ a, prefs, setPrefs, onClose, onComplete, onClaim }) {
   }, [st]) // eslint-disable-line
 
   const talk = i => {
-    if (talking) { speechSynthesis.cancel(); setTalking(false); return }
-    setTalking(speak(speechOf(a, i), prefs.rate, () => setTalking(false)))
+    if (talking) { stopVoice(); setTalking(false); return }
+    const end = () => setTalking(false)
+    const key = i === 3 ? 'hoan-thanh' : `${a.id}_c${i + 1}`
+    setTalking(playVoice(key, prefs.rate, end) || speak(speechOf(a, i), prefs.rate, end))
   }
   const toggle = () => {
-    try { audio() } catch { /* mở khóa âm thanh bằng thao tác chạm */ }
+    try { audio(); unlockVoice() } catch { /* mở khóa âm thanh bằng thao tác chạm */ }
     if (run) return setRun(false)
     if (rem === 0) setRem(TOTAL)
     if (prefs.autoTts && rem === TOTAL) talk(0)
     setRun(true)
   }
   const next = () => setRem(st === 0 ? 720 : st === 1 ? 180 : 0)
-  const restart = () => { setRun(false); setRem(TOTAL); 'speechSynthesis' in window && speechSynthesis.cancel(); setTalking(false) }
+  const restart = () => { setRun(false); setRem(TOTAL); stopVoice(); setTalking(false) }
   const el = TOTAL - rem
   const bar = (from, len) => `${Math.min(100, Math.max(0, ((el - from) / len) * 100))}%`
   const S = STAGES[Math.min(st, 2)]
@@ -203,6 +293,12 @@ function Play({ a, prefs, setPrefs, onClose, onComplete, onClaim }) {
             </div>
             <div className="pt-3 border-t border-amber-100 flex flex-wrap items-center gap-x-4 gap-y-2 text-[11px] font-semibold">
               <label className="flex items-center gap-1.5"><input type="checkbox" checked={prefs.chime} onChange={e => setPrefs({ ...prefs, chime: e.target.checked })} className="accent-coral" />🔔 Chuông chặng</label>
+              <label className="flex items-center gap-1.5"><input type="checkbox" checked={prefs.tick} onChange={e => setPrefs({ ...prefs, tick: e.target.checked })} className="accent-coral" />⏱️ Tích tắc</label>
+              <label className="flex items-center gap-1.5">🎵 Nhạc nền
+                <select value={prefs.music} onChange={e => setPrefs({ ...prefs, music: e.target.value })} className="bg-white border border-amber-200 rounded-lg px-1.5 py-1 font-bold">
+                  <option value="off">Tắt</option><option value="calm">Nhạc êm</option><option value="rain">Mưa nhẹ</option>
+                </select>
+              </label>
               <label className="flex items-center gap-1.5"><input type="checkbox" checked={prefs.autoTts} onChange={e => setPrefs({ ...prefs, autoTts: e.target.checked })} className="accent-emerald-600" />🎙️ Tự đọc khi chuyển chặng</label>
               <div className="flex items-center gap-1 ml-auto">
                 {[0.85, 1, 1.15].map(r => (
@@ -281,7 +377,7 @@ export default function App() {
   const [done, setDone] = useState(saved.completed || [])
   const [bonus, setBonus] = useState(saved.bonusStars || 0)
   const [wi, setWi] = useState(saved.whatIfCount || 0)
-  const [prefs, setPrefs] = useState({ chime: true, autoTts: false, rate: 1, ...(saved.prefs || {}) })
+  const [prefs, setPrefs] = useState({ chime: true, autoTts: false, rate: 1, tick: true, music: 'calm', ...(saved.prefs || {}) })
   const [tab, setTab] = useState('discover')
   const [age, setAge] = useState('all')
   const [mats, setMats] = useState([])
