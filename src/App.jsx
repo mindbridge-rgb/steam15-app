@@ -1,7 +1,24 @@
-import { useState, useEffect, useRef, useMemo } from 'react'
+import { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import { AGE_GROUPS, MATERIAL_TAGS, STEAM_COLORS, ACTIVITIES, SOS_SCENARIOS } from './data'
+import { supabase } from './supabase'
+import { uuid, readLogs, writeLogs, mergeLogs, syncLogs } from './sync'
+import Admin from './Admin.jsx'
 
-const KEY = 'steam15_app_data_v2'
+const KEY = 'steam15_app_data_v2' // dữ liệu cũ của bản 1 (chỉ để nhập một lần)
+const PK = 'steam15_prefs'
+const readPrefs = () => {
+  try {
+    const p = JSON.parse(localStorage.getItem(PK))
+    if (p) return p
+    const o = JSON.parse(localStorage.getItem(KEY))
+    return (o && o.prefs) || {}
+  } catch { return {} }
+}
+const parseOld = c => {
+  const m = /(\d+):(\d+) • (\d+)\/(\d+)\/(\d+)/.exec(c.completedAt || '')
+  return m ? new Date(+m[5], +m[4] - 1, +m[3], +m[1], +m[2]).toISOString() : new Date().toISOString()
+}
+const SYNC = { idle: '☁️ Đang kiểm tra...', busy: '🔄 Đang đồng bộ...', ok: '✅ Đã đồng bộ', off: '📴 Đang offline, sẽ gửi khi có mạng', err: '⚠️ Chưa đồng bộ được' }
 const TOTAL = 900
 const pad = n => String(n).padStart(2, '0')
 const dstr = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
@@ -372,23 +389,67 @@ function Play({ a, prefs, setPrefs, onClose, onComplete, onClaim }) {
 }
 
 // ---- Ứng dụng ----
-export default function App() {
-  const saved = useMemo(() => { try { return JSON.parse(localStorage.getItem(KEY)) || {} } catch { return {} } }, [])
-  const [done, setDone] = useState(saved.completed || [])
-  const [bonus, setBonus] = useState(saved.bonusStars || 0)
-  const [wi, setWi] = useState(saved.whatIfCount || 0)
-  const [prefs, setPrefs] = useState({ chime: true, autoTts: false, rate: 1, tick: true, music: 'calm', ...(saved.prefs || {}) })
+export default function App({ user = null, profile = null, onSignOut }) {
+  const uid = user ? user.id : null
+  const [logs, setLogs] = useState(() => readLogs(uid))
+  const [prefs, setPrefs] = useState(() => ({ chime: true, autoTts: false, rate: 1, tick: true, music: 'calm', ...readPrefs() }))
+  const [sync, setSync] = useState('idle')
   const [tab, setTab] = useState('discover')
   const [age, setAge] = useState('all')
   const [mats, setMats] = useState([])
   const [open, setOpen] = useState(null)
   const [reset, setReset] = useState(false)
   const [toast, setToast] = useState(null)
+  const logsRef = useRef(logs)
+  logsRef.current = logs
+  const busy = useRef(false)
 
-  useEffect(() => {
-    try { localStorage.setItem(KEY, JSON.stringify({ completed: done, bonusStars: bonus, whatIfCount: wi, prefs })) } catch { /* bộ nhớ đầy */ }
-  }, [done, bonus, wi, prefs])
+  const done = useMemo(() => logs.filter(l => l.kind === 'complete').map(l => {
+    const d = new Date(l.at)
+    return { id: l.activity_id, title: l.title, emoji: l.emoji, dateStr: dstr(d), completedAt: `${pad(d.getHours())}:${pad(d.getMinutes())} • ${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}` }
+  }), [logs])
+  const wi = logs.filter(l => l.kind === 'whatif').length
+  const bonus = wi
+  const pendingCount = logs.filter(l => !l.s).length
+
+  useEffect(() => { writeLogs(uid, logs) }, [uid, logs])
+  useEffect(() => { try { localStorage.setItem(PK, JSON.stringify(prefs)) } catch { /* bộ nhớ đầy */ } }, [prefs])
   useEffect(() => { if (open) { document.body.style.overflow = 'hidden'; return () => { document.body.style.overflow = '' } } }, [open])
+
+  // Nhập một lần dữ liệu cũ của bản 1 (lưu trên máy này) vào tài khoản đang dùng
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(KEY)
+      if (!raw) return
+      const o = JSON.parse(raw)
+      const add = (o.completed || []).map(c => ({ id: uuid(), kind: 'complete', activity_id: c.id, title: c.title, emoji: c.emoji, at: parseOld(c), s: false }))
+      const now = new Date().toISOString()
+      for (let i = 0; i < (o.bonusStars || 0); i++) add.push({ id: uuid(), kind: 'whatif', activity_id: 'import', title: 'Thử thách nâng cấp', emoji: '✨', at: now, s: false })
+      localStorage.removeItem(KEY)
+      if (add.length) setLogs(l => mergeLogs(l, add))
+    } catch { /* bỏ qua */ }
+  }, [])
+
+  // Đồng bộ với Supabase (chỉ khi đã đăng nhập)
+  const doSync = useCallback(async () => {
+    if (!uid || busy.current) return
+    busy.current = true
+    setSync('busy')
+    const r = await syncLogs(uid, logsRef.current)
+    busy.current = false
+    if (r.ok) {
+      const ids = new Set(r.logs.map(l => l.id))
+      setLogs(cur => mergeLogs(cur.filter(l => !l.s || ids.has(l.id)), r.logs))
+      setSync('ok')
+    } else setSync(navigator.onLine ? 'err' : 'off')
+  }, [uid])
+  useEffect(() => { doSync() }, [doSync])
+  useEffect(() => {
+    const f = () => doSync()
+    window.addEventListener('online', f)
+    return () => window.removeEventListener('online', f)
+  }, [doSync])
+  useEffect(() => { if (uid && logs.some(l => !l.s)) doSync() }, [logs, uid, doSync])
 
   const say = (t, m) => { setToast({ t, m }); setTimeout(() => setToast(null), 4200) }
   const stars = done.length + bonus
@@ -397,17 +458,26 @@ export default function App() {
   const list = ACTIVITIES.filter(a => (age === 'all' || a.ageGroup === age) && mats.every(m => a.materialsTags.includes(m)))
   const go = t => { setTab(t); window.scrollTo({ top: 0, behavior: 'smooth' }) }
 
+  const addLog = (kind, a) => setLogs(l => [...l, { id: uuid(), kind, activity_id: a.id, title: a.title, emoji: a.emoji, at: new Date().toISOString(), s: false }])
   const complete = a => {
-    const n = new Date()
-    setDone(d => [...d, { id: a.id, title: a.title, emoji: a.emoji, completedAt: `${pad(n.getHours())}:${pad(n.getMinutes())} • ${pad(n.getDate())}/${pad(n.getMonth() + 1)}/${n.getFullYear()}`, dateStr: dstr(n) }])
+    addLog('complete', a)
     setOpen(null)
     if (prefs.chime) chime('done')
     say('Tuyệt vời quá, Kỹ sư nhí! 🌟', `Bé vừa hoàn thành "${a.title}" và nhận +1 Sao!`)
   }
   const claim = () => {
-    setBonus(b => b + 1); setWi(w => w + 1)
+    addLog('whatif', open)
     if (prefs.chime) chime('done')
     say('Chinh phục thử thách! ✨', 'Bé nhận thêm +1 Sao thưởng!')
+  }
+  const doReset = async () => {
+    if (uid) {
+      if (!navigator.onLine) { setReset(false); return say('Cần có mạng', 'Hãy kết nối mạng để xóa dữ liệu trên tài khoản.') }
+      const { error } = await supabase.from('activity_logs').delete().eq('user_id', uid)
+      if (error) { setReset(false); return say('Chưa xóa được', 'Hãy thử lại sau nhé.') }
+    }
+    setLogs([])
+    setReset(false)
   }
 
   const badges = [
@@ -440,7 +510,7 @@ export default function App() {
         </div>
       </header>
 
-      {tab === 'discover' ? (
+      {tab === 'admin' ? <Admin /> : tab === 'discover' ? (
         <main className="flex-1 px-4 pt-4 space-y-5">
           <section className="bg-white rounded-3xl p-4 shadow-soft border border-amber-100/80 space-y-3.5">
             <div className="flex items-center justify-between">
@@ -514,6 +584,17 @@ export default function App() {
             </div>
           </section>
 
+          {uid && (
+            <section className="bg-white rounded-3xl p-4 border border-amber-100 shadow-sm flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="font-display font-bold text-sm truncate">{profile && profile.child_name ? `Bé ${profile.child_name}` : 'Tài khoản'}</p>
+                <p className="text-[11px] text-muted truncate">{user.email}</p>
+                <p className="text-[11px] font-semibold mt-1">{SYNC[sync]}{pendingCount ? ` • ${pendingCount} mục chờ gửi` : ''}</p>
+              </div>
+              <button onClick={onSignOut} className="px-3.5 py-2 rounded-xl bg-creamDark font-bold text-xs shrink-0">Đăng xuất</button>
+            </section>
+          )}
+
           <section className="space-y-3">
             <h3 className="font-display font-bold text-base px-1">🏅 Bộ sưu tập 4 Huy hiệu</h3>
             {badges.map(b => {
@@ -560,7 +641,7 @@ export default function App() {
       )}
 
       <nav className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-lg bg-white/95 backdrop-blur-md border-t border-amber-100 px-6 pt-2.5 pb-safe z-30 flex items-center justify-around">
-        {[['discover', '🧭', 'Khám phá'], ['journal', '🏅', 'Nhật ký']].map(([id, ic, lb]) => (
+        {[['discover', '🧭', 'Khám phá'], ['journal', '🏅', 'Nhật ký'], ...(profile && profile.is_admin ? [['admin', '🛡️', 'Quản lý']] : [])].map(([id, ic, lb]) => (
           <button key={id} onClick={() => go(id)} className={`flex flex-col items-center gap-1 px-5 py-1.5 rounded-2xl font-bold ${tab === id ? 'text-coral bg-coralSoft/70' : 'text-muted font-semibold'}`}>
             <span className="text-xl leading-none">{ic}</span><span className="text-[11px]">{lb}</span>
           </button>
@@ -577,7 +658,7 @@ export default function App() {
             <p className="text-xs text-muted">Toàn bộ số sao, chuỗi ngày, huy hiệu và lịch sử sẽ bị xóa để bắt đầu lại.</p>
             <div className="grid grid-cols-2 gap-2.5">
               <button onClick={() => setReset(false)} className="py-2.5 rounded-2xl bg-creamDark font-bold text-xs">Hủy bỏ</button>
-              <button onClick={() => { setDone([]); setBonus(0); setWi(0); setReset(false) }} className="py-2.5 rounded-2xl bg-coral text-white font-bold text-xs">Xác nhận xóa</button>
+              <button onClick={doReset} className="py-2.5 rounded-2xl bg-coral text-white font-bold text-xs">Xác nhận xóa</button>
             </div>
           </div>
         </div>
